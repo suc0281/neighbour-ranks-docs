@@ -43,7 +43,70 @@ async function findNote(env: Env, segments: string[]): Promise<NoteRow | null> {
   return note;
 }
 
-export async function serveDocs(req: Request, env: Env): Promise<Response> {
+/**
+ * A note that was moved or renamed keeps its old address: send the visitor to the new one.
+ * Private notes (or parts of a private note) stay hidden, so a redirect never reveals where they went.
+ */
+async function movedTo(env: Env, url: URL, segments: string[], lowered: string[]): Promise<Response | null> {
+  const candidates = ancestors(lowered.join("/")).slice(0, 9);
+  const ph = candidates.map(() => "?").join(",");
+  const hit = await env.DB.prepare(
+    `SELECT r.path AS old_path, n.path AS new_path, n.visibility, p.visibility AS parent_visibility
+       FROM redirects r JOIN notes n ON n.id = r.note_id LEFT JOIN notes p ON p.id = n.parent_id
+      WHERE r.path IN (${ph}) ORDER BY length(r.path) DESC LIMIT 1`,
+  )
+    .bind(...candidates)
+    .first<{ old_path: string; new_path: string; visibility: string; parent_visibility: string | null }>();
+  if (!hit || (hit.parent_visibility ?? hit.visibility) === "private") return null;
+  const rest = segments.slice(hit.old_path.split("/").length).map(encodeURIComponent).join("/");
+  const target = `/${hit.new_path.split("/").map(encodeURIComponent).join("/")}${rest ? `/${rest}` : url.pathname.endsWith("/") ? "/" : ""}`;
+  // 302, not 301: the old address can be reused by a new note later, and browsers keep 301s.
+  return new Response(null, { status: 302, headers: { location: `${url.origin}${target}${url.search}`, "cache-control": "no-store" } });
+}
+
+// ---------- "Opened" alerts ----------
+
+/** Link-preview robots, crawlers and scripts: their fetches are not someone opening the note. */
+const NOT_A_PERSON =
+  /bot|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|slack|telegram|discord|skype|embedly|vkshare|pinterest|bitly|curl|wget|python|node|go-http|java\/|okhttp|axios|headless|lighthouse/i;
+
+function deviceOf(ua: string): string {
+  if (/ipad|tablet/i.test(ua)) return "tablet";
+  if (/mobi|iphone|android/i.test(ua)) return "phone";
+  return "computer";
+}
+
+/** The dashboard marks its owner's browser on the docs site, so their own visits are not counted. */
+const OWNER_COOKIE = "nr_owner";
+export const ownerMark = (env: Env, userId: string) => hmac(env.SESSION_SECRET, `owner:${userId}`);
+
+async function isOwner(req: Request, env: Env): Promise<boolean> {
+  const raw = readCookie(req, OWNER_COOKIE);
+  if (!raw) return false;
+  const dot = raw.lastIndexOf(".");
+  if (dot < 1) return false;
+  const expected = await ownerMark(env, raw.slice(0, dot));
+  const enc = new TextEncoder();
+  return timingSafeEqual(enc.encode(raw.slice(dot + 1)), enc.encode(expected));
+}
+
+async function recordOpen(req: Request, env: Env, noteId: string) {
+  const ua = req.headers.get("user-agent") ?? "";
+  if (!ua || NOT_A_PERSON.test(ua)) return;
+  const purpose = req.headers.get("sec-purpose") ?? req.headers.get("purpose") ?? "";
+  if (/prefetch|prerender/i.test(purpose)) return;
+  if (await isOwner(req, env)) return;
+  const country = ((req as unknown as { cf?: { country?: string } }).cf?.country ?? null) || null;
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO opens (note_id, at, country, device) VALUES (?, ?, ?, ?)`).bind(noteId, Date.now(), country, deviceOf(ua)),
+    // Keep the latest 1,000 opens per note.
+    env.DB.prepare(
+      `DELETE FROM opens WHERE note_id = ? AND id <= (SELECT id FROM opens WHERE note_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1000)`,
+    ).bind(noteId, noteId),
+  ]);
+}
+
+export async function serveDocs(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
   if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "POST") return html("Method not allowed", 405);
 
@@ -54,6 +117,22 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
     return notFound();
   }
   if (url.pathname === "/") return html(messagePage("Docs", "Nothing to see here."), 200);
+  // Sets the owner cookie (see ownerMark). Note paths cannot start with a dot, so this never hides a note.
+  if (url.pathname === "/.nr/owner") {
+    const u = url.searchParams.get("u") ?? "";
+    const s = url.searchParams.get("s") ?? "";
+    const enc = new TextEncoder();
+    if (!u || !s || !timingSafeEqual(enc.encode(s), enc.encode(await ownerMark(env, u)))) return new Response(null, { status: 403 });
+    const secure = url.protocol === "https:" ? "; Secure" : "";
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "set-cookie": `${OWNER_COOKIE}=${u}.${s}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${secure}`,
+        "cache-control": "no-store",
+        "x-robots-tag": "noindex",
+      },
+    });
+  }
   if (url.pathname === "/robots.txt") {
     return new Response("User-agent: *\nDisallow:\n", { headers: { "content-type": "text/plain" } });
   }
@@ -61,7 +140,7 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
   // Note paths are lowercase; files inside a note keep their case.
   const lowered = segments.map((s) => s.toLowerCase());
   const note = await findNote(env, lowered);
-  if (!note) return notFound();
+  if (!note) return (await movedTo(env, url, segments, lowered)) ?? notFound();
   const rest = segments.slice(note.path.split("/").length).join("/");
   const isFolderNote = note.file_count > 1;
 
@@ -121,6 +200,13 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
   // Prefer the exact match, then .html, then folder/index.html.
   const hit = wanted.map((w) => file.results.find((f) => f.path === w)).find(Boolean);
   if (!hit) return notFound();
+
+  // An open is the note's own page being loaded, not its images or styles. The main note's switch decides.
+  if (access.notify && req.method === "GET" && (rest === "" || hit.path === note.entry)) {
+    const work = recordOpen(req, env, note.id).catch(() => {});
+    if (ctx) ctx.waitUntil(work);
+    else await work;
+  }
 
   const etag = `"${hit.sha256.slice(0, 32)}"`;
   const headers: Record<string, string> = {

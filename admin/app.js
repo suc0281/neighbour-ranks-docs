@@ -1,7 +1,7 @@
 // Dashboard for docs.neighborranks.com. Plain JavaScript, no build step.
 
 const $ = (id) => document.getElementById(id);
-const state = { folders: [], notes: [], docsOrigin: "", current: "", tag: "", search: "", user: null, kind: "all", sort: "recent", open: new Set(), note: "", expanded: new Set(JSON.parse(localStorage.getItem("nr_expanded") || "[]")) };
+const state = { folders: [], notes: [], docsOrigin: "", current: "", tag: "", search: "", user: null, kind: "all", sort: localStorage.getItem("nr_sort") || "recent", open: new Set(), note: "", expanded: new Set(JSON.parse(localStorage.getItem("nr_expanded") || "[]")) };
 const saveExpanded = () => localStorage.setItem("nr_expanded", JSON.stringify([...state.expanded]));
 
 // ---------- API ----------
@@ -21,6 +21,75 @@ async function api(path, { method = "GET", body } = {}) {
   return data;
 }
 
+const regionName = new Intl.DisplayNames(undefined, { type: "region" });
+function place(code) {
+  if (!code || code === "XX" || code === "T1") return "Unknown place";
+  try {
+    return regionName.of(code) || code;
+  } catch {
+    return code;
+  }
+}
+const DEVICE = { phone: "phone", tablet: "tablet", computer: "computer" };
+const openLine = (o) => `${place(o.country)} · ${DEVICE[o.device] || "device"}`;
+const unseenTotal = () => state.notes.reduce((s, n) => s + (n.opens?.unseen || 0), 0);
+
+function renderBell() {
+  const n = unseenTotal();
+  $("bellCount").hidden = !n;
+  $("bellCount").textContent = n > 99 ? "99+" : String(n);
+  $("bellBtn").title = n ? `${n} new open${n > 1 ? "s" : ""}` : "Opened alerts";
+}
+
+async function openBell() {
+  const menu = $("bellMenu");
+  menu.hidden = false;
+  $("bellBtn").setAttribute("aria-expanded", "true");
+  menu.innerHTML = `<div class="bell-empty">Loading…</div>`;
+  const { opens } = await api("/opens?limit=30");
+  const watching = state.notes.filter((x) => x.notify).length;
+  menu.innerHTML =
+    `<div class="bell-head">Opened <small class="muted">${watching} note${watching === 1 ? "" : "s"} with alerts on</small></div>` +
+    (opens.length
+      ? opens
+          .map(
+            (o) =>
+              `<button class="open-row${o.seen ? "" : " new"}" data-note="${o.note_id}"><span class="dot"></span><b>${esc(o.title)}</b><small>${ago(o.at)} · ${esc(openLine(o))}</small></button>`,
+          )
+          .join("")
+      : `<div class="bell-empty">No opens yet. Turn on <b>Alerts</b> on a note's page, and each time someone opens it shows up here. Your own visits are not counted.</div>`);
+  if (unseenTotal()) {
+    await api("/opens/seen", { method: "POST", body: {} });
+    for (const x of state.notes) if (x.opens) x.opens.unseen = 0;
+    renderBell();
+    renderTree();
+  }
+}
+function closeBell() {
+  $("bellMenu").hidden = true;
+  $("bellBtn").setAttribute("aria-expanded", "false");
+}
+$("bellBtn").onclick = () => ($("bellMenu").hidden ? openBell().catch((err) => toast(esc(err.message), { error: true })) : closeBell());
+
+/** The opens list on a note's page. Viewing it marks that note's opens as seen. */
+async function loadNoteOpens(n) {
+  const box = document.querySelector(".nv-opens");
+  if (!box) return;
+  const { opens } = await api(`/opens?note=${n.id}&limit=50`);
+  if (state.note !== n.id) return;
+  box.innerHTML = opens.length
+    ? `<div class="opens-list">${opens
+        .map((o) => `<div class="o${o.seen ? "" : " new"}"><b title="${new Date(o.at).toLocaleString()}">${ago(o.at)}</b><span>${esc(openLine(o))}</span></div>`)
+        .join("")}</div>`
+    : `<div class="nv-empty">${n.notify ? "Nobody has opened it since alerts were turned on." : "Turn on Alerts to see each time someone opens this note."}</div>`;
+  if (n.opens?.unseen) {
+    await api("/opens/seen", { method: "POST", body: { note: n.id } });
+    n.opens.unseen = 0;
+    renderBell();
+    renderTree();
+  }
+}
+
 async function refresh() {
   const t = await api("/tree");
   state.folders = t.folders;
@@ -30,6 +99,7 @@ async function refresh() {
   $("brandSub").href = t.docs_origin;
   if (state.current && !state.folders.some((f) => f.path === state.current)) state.current = "";
   render();
+  renderBell();
 }
 
 // ---------- helpers ----------
@@ -54,6 +124,11 @@ function ago(ms) {
   if (h < 24) return `${h} h ago`;
   const d = Math.round(h / 24);
   if (d < 30) return `${d} d ago`;
+  return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+/** A calendar date like "6 Dec 2026". */
+function day(ms) {
   return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
 
@@ -186,6 +261,7 @@ function render() {
   $("tagSettingsBtn").hidden = !!note || !state.tag;
   if (note) {
     renderNoteView(note);
+    loadNoteOpens(note).catch(() => {});
   } else {
     renderCrumbs();
     renderMain();
@@ -199,6 +275,7 @@ function render() {
   }
   document.title = `${note ? note.title : state.tag ? "#" + state.tag : folderName(state.current)} · NeighborRanks Docs`;
   closeDrawer();
+  closeBell();
 }
 
 function renderNoteView(n) {
@@ -220,6 +297,7 @@ function renderNoteView(n) {
   const chips = [
     `<span class="meta-chip">${icon(KIND_ICON[k])}${KIND_LABEL[k]}</span>`,
     `<span class="meta-chip ${access.visibility}">${icon(access.visibility === "public" ? "globe" : access.visibility === "password" ? "lock" : "eye-off")}${visText}${main ? " · from main note" : ""}</span>`,
+    `<span class="meta-chip" title="${new Date(n.created_at).toLocaleString()}">Created ${day(n.created_at)}</span>`,
     `<span class="meta-chip" title="${new Date(n.updated_at).toLocaleString()}">Updated ${ago(n.updated_at)}</span>`,
     `<span class="meta-chip">${n.file_count > 1 ? `${n.file_count} files · ` : ""}${size(n.total_size)}</span>`,
     ...(n.tags || []).map((t) => `<button class="tag-chip" data-tag="${esc(t)}">#${esc(t)}</button>`),
@@ -241,10 +319,22 @@ function renderNoteView(n) {
       <a class="nv-url" href="${esc(n.url)}" target="_blank" rel="noopener">${icon("link")}<span>${esc(n.url.replace(/^https?:\/\//, ""))}</span></a>
       <button class="btn" data-act="copy">${icon("link")}Copy link</button>
       <a class="btn" href="${esc(n.url)}" target="_blank" rel="noopener">${icon("open")}Open</a>
+      ${
+        main
+          ? ""
+          : `<button class="btn${n.notify ? " on" : ""}" data-act="notify" title="${n.notify ? "Alerts are on: each open is recorded. Click to turn off." : "Record each time someone opens this note"}">${icon(n.notify ? "bell" : "bell-off")}Alerts ${n.notify ? "on" : "off"}</button>`
+      }
       <button class="btn primary" data-act="edit">${icon("edit")}Edit</button>
     </div>
     <div class="nv-meta">${chips}</div>
     ${partsBox}
+    ${
+      !main && (n.notify || n.opens?.total)
+        ? `<div class="nv-section"><div class="section-row"><div class="section-title">Opens${n.opens?.total ? ` · ${n.opens.total}` : ""}</div>${
+            n.opens?.total ? `<button class="link-btn" data-act="clear-opens">Clear</button>` : ""
+          }</div><div class="nv-opens"><div class="nv-empty">Loading…</div></div></div>`
+        : ""
+    }
     <div class="nv-section"><div class="section-title">Preview</div>${preview}</div>
   </div>`;
 }
@@ -274,6 +364,7 @@ function renderTree() {
           : `<span class="twist-gap"></span>`) +
         `<button class="tree-item note-item${state.note === n.id ? " active" : ""}${n.parent_id ? " part" : ""}" data-note="${n.id}" draggable="true" title="/${esc(n.path)}">` +
         `<span class="ti ${k}">${icon(KIND_ICON[k])}</span><span class="name">${esc(n.title)}</span>` +
+        `${n.opens?.unseen ? `<span class="new-opens" title="${n.opens.unseen} new open${n.opens.unseen > 1 ? "s" : ""}">${n.opens.unseen}</span>` : ""}` +
         `${!n.parent_id && n.visibility !== "public" ? `<span class="vis-dot" title="${VIS_LABEL[n.visibility]}">${icon(n.visibility === "password" ? "lock" : "eye-off")}</span>` : ""}</button></div>`,
     );
     if (open) for (const p of parts) noteItem(p, depth + 1);
@@ -363,7 +454,7 @@ function noteRow(n, showFolder, { child = false, inList = null } = {}) {
       <div class="title"><a href="#note/${n.id}" data-note="${n.id}">${esc(n.title)}</a>${vis}</div>
       <div class="sub"><span class="p">/${esc(showFolder || child ? n.path : n.slug)}${n.file_count > 1 ? "/" : ""}</span>${toggle}${partOf}${tags}</div>
     </div>
-    <div class="meta"><span title="${new Date(n.updated_at).toLocaleString()}">${ago(n.updated_at)}</span><small>${n.file_count > 1 ? `${n.file_count} files · ` : ""}${size(n.total_size)}</small></div>
+    <div class="meta"><span title="Created ${new Date(n.created_at).toLocaleString()}">${day(n.created_at)}</span><small title="Last updated ${new Date(n.updated_at).toLocaleString()}">edited ${ago(n.updated_at)} · ${size(n.total_size)}</small></div>
     <div class="acts">
       <button class="icon-btn" data-act="copy" title="Copy link" aria-label="Copy link">${icon("link")}</button>
       <a class="icon-btn" href="${esc(n.url)}" target="_blank" rel="noopener" title="Open" aria-label="Open">${icon("open")}</a>
@@ -391,9 +482,13 @@ function renderMain() {
   const counts = { all: shown.length, html: 0, text: 0 };
   for (const n of shown) counts[n.kind === "text" ? "text" : "html"]++;
   if (state.kind !== "all") notes = notes.filter((n) => (n.kind === "text" ? "text" : "html") === state.kind);
-  notes = [...notes].sort(
-    state.sort === "name" ? (x, y) => x.title.localeCompare(y.title) : (x, y) => y.updated_at - x.updated_at,
-  );
+  const SORTS = {
+    recent: (x, y) => y.updated_at - x.updated_at,
+    created: (x, y) => y.created_at - x.created_at,
+    oldest: (x, y) => x.created_at - y.created_at,
+    name: (x, y) => x.title.localeCompare(y.title),
+  };
+  notes = [...notes].sort(SORTS[state.sort] || SORTS.recent);
 
   $("folderChips").innerHTML =
     !q && !state.tag && sub.length
@@ -412,7 +507,14 @@ function renderMain() {
   const toolbar = `<div class="list-bar">
       <div class="section-title">${q ? `Results for “${esc(state.search.trim())}”` : "Notes"}</div>
       <div class="seg" role="group" aria-label="Type">${seg("all", "All")}${seg("html", "HTML")}${seg("text", "Text")}</div>
-      <select class="sort" id="sortSel" aria-label="Sort"><option value="recent"${state.sort === "recent" ? " selected" : ""}>Recently updated</option><option value="name"${state.sort === "name" ? " selected" : ""}>Name A–Z</option></select>
+      <select class="sort" id="sortSel" aria-label="Sort">${[
+        ["recent", "Recently updated"],
+        ["created", "Newest created"],
+        ["oldest", "Oldest created"],
+        ["name", "Name A–Z"],
+      ]
+        .map(([v, l]) => `<option value="${v}"${state.sort === v ? " selected" : ""}>${l}</option>`)
+        .join("")}</select>
     </div>`;
 
   if (!notes.length) {
@@ -520,6 +622,7 @@ document.addEventListener("click", (e) => {
     return $(start.dataset.start === "paste" ? "pasteBtn" : "writeBtn").click();
   }
   if (!e.target.closest(".menu-wrap")) closeMenu();
+  if (!e.target.closest(".menu-wrap") || e.target.closest(".open-row")) closeBell();
 
   const tagBtn = e.target.closest("[data-tag]");
   if (tagBtn) return goTag(tagBtn.dataset.tag);
@@ -538,6 +641,8 @@ document.addEventListener("click", (e) => {
     const note = state.notes.find((n) => n.id === act.closest("[data-id]").dataset.id);
     if (act.dataset.act === "copy") copyLink(note);
     if (act.dataset.act === "edit") openEdit(note);
+    if (act.dataset.act === "notify") setNotify(note, !note.notify);
+    if (act.dataset.act === "clear-opens") clearOpens(note);
   }
 });
 
@@ -548,10 +653,16 @@ $("search").addEventListener("input", (e) => {
 document.addEventListener("change", (e) => {
   if (e.target.id === "sortSel") {
     state.sort = e.target.value;
+    localStorage.setItem("nr_sort", state.sort);
     renderMain();
   }
 });
 document.addEventListener("keydown", (e) => {
+  if (e.key === "\\" && (e.ctrlKey || e.metaKey) && !phone.matches) {
+    e.preventDefault();
+    setSide(sideClosed() ? "locked" : "closed");
+    return;
+  }
   const el = e.target instanceof Element ? e.target : document.body;
   const typing = el.closest("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]");
   if (e.key === "/" && !typing) {
@@ -563,6 +674,7 @@ document.addEventListener("keydown", (e) => {
     renderMain();
   } else if (e.key === "Escape") {
     closeMenu();
+    closeBell();
     closeDrawer();
   }
 });
@@ -580,8 +692,47 @@ $("uploadBtn").onclick = () => {
 function closeDrawer() {
   $("app").classList.remove("drawer");
 }
-$("menuBtn").onclick = () => $("app").classList.add("drawer");
 $("scrim").onclick = closeDrawer;
+
+// Sidebar: locked open (default) or closed. Closed, it slides in over the page when you point at the
+// left edge or the menu button, and slides away when the pointer leaves. Remembered on this browser.
+const phone = matchMedia("(max-width: 760px)");
+function setSide(mode) {
+  localStorage.setItem("nr_side", mode);
+  const closed = mode === "closed";
+  $("app").classList.toggle("side-closed", closed);
+  $("app").classList.remove("peek");
+  const label = closed ? "Keep sidebar open" : "Close sidebar";
+  $("sideToggle").title = `${label} (Ctrl+\\)`;
+  $("sideToggle").setAttribute("aria-label", label);
+  $("sideToggle").querySelector("use").setAttribute("href", closed ? "#i-pin" : "#i-sidebar");
+}
+let peekTimer;
+function peek(on) {
+  clearTimeout(peekTimer);
+  if (on) $("app").classList.add("peek");
+  else peekTimer = setTimeout(() => $("app").classList.remove("peek"), 250);
+}
+const sideClosed = () => $("app").classList.contains("side-closed") && !phone.matches;
+$("sideToggle").onclick = () => (phone.matches ? closeDrawer() : setSide(sideClosed() ? "locked" : "closed"));
+$("menuBtn").onclick = () => (phone.matches ? $("app").classList.add("drawer") : $("app").classList.toggle("peek"));
+$("menuBtn").onmouseenter = () => sideClosed() && peek(true);
+$("sideEdge").onmouseenter = () => peek(true);
+$("sideEdge").ondragenter = () => peek(true);
+$("side").onmouseenter = () => sideClosed() && peek(true);
+$("side").onmouseleave = () => sideClosed() && peek(false);
+// Also slide it away when the pointer moves well past it, on a click outside it, or on Esc.
+const peeking = () => sideClosed() && $("app").classList.contains("peek");
+document.addEventListener("pointermove", (e) => {
+  if (peeking() && e.clientX > $("side").getBoundingClientRect().right + 60) peek(false);
+});
+document.addEventListener("pointerdown", (e) => {
+  if (peeking() && !e.target.closest("#side, #menuBtn")) $("app").classList.remove("peek");
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && peeking()) $("app").classList.remove("peek");
+});
+setSide(localStorage.getItem("nr_side") === "closed" ? "closed" : "locked");
 
 // ---------- reading dropped files ----------
 
@@ -956,7 +1107,7 @@ function openEdit(note) {
   $("ePart").title = hasParts ? "This note has pages inside it, so it cannot go inside another note." : "";
   $("eErr").hidden = true;
   $("eEditText").hidden = note.kind !== "text";
-  $("eInfo").textContent = `Version ${note.version} · ${note.file_count} file${note.file_count > 1 ? "s" : ""} · ${size(note.total_size)} · updated ${ago(note.updated_at)}`;
+  $("eInfo").textContent = `Version ${note.version} · ${note.file_count} file${note.file_count > 1 ? "s" : ""} · ${size(note.total_size)} · created ${day(note.created_at)} · updated ${ago(note.updated_at)}`;
   syncEdit();
   $("editDlg").showModal();
 }
@@ -1194,6 +1345,49 @@ window.addEventListener("hashchange", () => {
   else if (!tag && (folder !== state.current || state.tag || state.note)) go(folder);
 });
 
+async function setNotify(note, on) {
+  try {
+    await api(`/note?path=${encodeURIComponent(note.path)}`, { method: "PATCH", body: { notify: on } });
+    await refresh();
+    toast(on ? "Alerts on. Each time someone opens this note, it shows under the bell." : "Alerts off. Opens are no longer recorded.");
+  } catch (err) {
+    toast(esc(err.message), { error: true });
+  }
+}
+
+async function clearOpens(note) {
+  if (!confirm(`Clear the open history of "${note.title}"? This cannot be undone.`)) return;
+  try {
+    await api(`/opens?note=${note.id}`, { method: "DELETE" });
+    await refresh();
+  } catch (err) {
+    toast(esc(err.message), { error: true });
+  }
+}
+
+// New opens show up without reloading: check when the tab comes back, and every minute while it is open.
+async function quietRefresh() {
+  if (document.hidden || document.querySelector("dialog[open]") || !$("bellMenu").hidden) return;
+  const before = unseenTotal();
+  const t = await api("/tree").catch(() => null);
+  if (!t) return;
+  const changed = JSON.stringify(t.notes) !== JSON.stringify(state.notes) || JSON.stringify(t.folders) !== JSON.stringify(state.folders);
+  if (!changed) return;
+  state.notes = t.notes;
+  state.folders = t.folders;
+  // Re-rendering the note page would reload its preview, so only the parts around it update there.
+  if (state.note) {
+    renderTree();
+    renderBell();
+  } else {
+    render();
+    renderBell();
+  }
+  if (unseenTotal() > before) document.title = `(${unseenTotal()}) ${document.title.replace(/^\(\d+\) /, "")}`;
+}
+document.addEventListener("visibilitychange", () => !document.hidden && quietRefresh());
+setInterval(quietRefresh, 60000);
+
 // ---------- start ----------
 
 (async () => {
@@ -1204,4 +1398,12 @@ window.addEventListener("hashchange", () => {
   $("avatar").textContent = (me.user.name || me.user.email).trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
   ({ tag: state.tag, folder: state.current, note: state.note = "" } = applyHash());
   await refresh();
+  // Mark this browser on the docs site as the owner's, so opening your own notes is not counted.
+  api("/owner-mark")
+    .then(({ url }) => {
+      const img = new Image();
+      img.referrerPolicy = "no-referrer";
+      img.src = url;
+    })
+    .catch(() => {});
 })().catch((err) => toast(esc(err.message), { error: true }));

@@ -34,6 +34,7 @@ export type NoteRow = {
   kind: "html" | "text";
   source_text: string | null;
   parent_id: string | null;
+  notify: number;
 };
 
 export type FolderRow = {

@@ -131,8 +131,8 @@ export function renderMarkdown(text: string): string {
   return out.join("\n");
 }
 
-export function textNotePage(title: string, text: string, updatedAt: number): string {
-  const date = new Date(updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+export function textNotePage(title: string, text: string): string {
+  // No date on the page: dates live in the dashboard only.
   const plain = text.replace(/[#*_>`~\[\]()-]/g, " ").replace(/\s+/g, " ").trim();
   const words = plain ? plain.split(" ").length : 0;
   const mins = Math.max(1, Math.round(words / 230));
@@ -174,7 +174,7 @@ li:has(.task){list-style:none;margin-left:-1.2em}
 </head>
 <body>
 <main>
-<header><h1>${esc(title)}</h1><div class="meta">Updated ${esc(date)} · ${mins} min read</div></header>
+<header><h1>${esc(title)}</h1><div class="meta">${mins} min read</div></header>
 <article>
 ${renderMarkdown(text)}
 </article>

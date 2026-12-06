@@ -80,7 +80,23 @@ textarea.input { height: 220px; padding: 10px; font: 12.5px/1.5 var(--mono); res
   width: 32px; height: 32px; border-radius: 9px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center;
   font-weight: 800; font-size: 15px; flex: none; box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.12);
 }
-.brand-text { min-width: 0; line-height: 1.25; }
+.brand-text { min-width: 0; line-height: 1.25; flex: 1; }
+.side-toggle { margin-right: -6px; color: var(--faint); }
+.side-toggle:hover { color: var(--ink); }
+.side-edge { display: none; }
+
+/* Sidebar closed (desktop): it hides, and slides back over the page when you point at the left edge
+   or the menu button. The pin in it keeps it open again. */
+@media (min-width: 761px) {
+  .app.side-closed { grid-template-columns: 1fr; }
+  .app.side-closed .side {
+    position: fixed; top: 8px; bottom: 8px; left: 0; width: 288px; z-index: 50; transform: translateX(-104%);
+    transition: transform 0.18s ease; border: 1px solid var(--line); border-left: 0; border-radius: 0 12px 12px 0; box-shadow: var(--shadow);
+  }
+  .app.side-closed.peek .side { transform: none; }
+  .app.side-closed .menu-btn { display: inline-grid; }
+  .app.side-closed .side-edge { display: block; position: fixed; left: 0; top: 0; bottom: 0; width: 12px; z-index: 40; }
+}
 .brand-name { font-weight: 700; letter-spacing: -0.01em; }
 .brand-sub { display: block; font-size: 12px; color: var(--faint); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand-sub:hover { color: var(--accent); }
@@ -126,6 +142,30 @@ kbd { font: 11px var(--mono); color: var(--faint); border: 1px solid var(--line)
 .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); height: 30px; padding: 0 10px; }
 .btn.ghost:hover { background: var(--sunk); color: var(--ink); }
 .menu-wrap { position: relative; }
+.bell-btn { position: relative; }
+.bell-count {
+  position: absolute; top: 2px; right: 1px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 99px; background: var(--accent);
+  color: var(--accent-ink); font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center;
+}
+.menu.bell-menu { width: 330px; max-height: 420px; overflow: auto; padding: 6px; }
+.bell-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px 8px; font-weight: 650; }
+.bell-head small { font-weight: 400; }
+.menu .open-row { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: start; width: 100%; }
+.open-row .dot { width: 8px; height: 8px; margin-top: 6px; border-radius: 99px; background: var(--line); grid-row: span 2; }
+.open-row.new .dot { background: var(--accent); }
+.open-row b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bell-empty { padding: 10px 8px 12px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.tree-item .new-opens { min-width: 17px; height: 17px; padding: 0 5px; border-radius: 99px; background: var(--accent); color: var(--accent-ink); font-size: 10.5px; font-weight: 700; line-height: 17px; text-align: center; }
+.btn.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.opens-list { border: 1px solid var(--line); border-radius: 11px; background: var(--panel); }
+.opens-list .o { display: flex; gap: 12px; align-items: center; padding: 9px 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.opens-list .o:first-child { border-top: 0; }
+.opens-list .o b { color: var(--ink); font-weight: 550; min-width: 150px; }
+.opens-list .o.new b::after { content: "new"; margin-left: 8px; padding: 1px 6px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
+.section-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.section-row .section-title { margin-bottom: 0; }
+.link-btn { border: 0; background: none; color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; padding: 0; }
+.link-btn:hover { color: var(--err, #a13); }
 .menu {
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; width: 250px; padding: 6px; border: 1px solid var(--line);
   border-radius: 11px; background: var(--panel); box-shadow: var(--shadow); display: grid; gap: 2px;

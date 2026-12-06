@@ -31,6 +31,6 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const host = new URL(req.url).host;
     if (host === env.ADMIN_HOST) return admin.fetch(req, env, ctx);
-    return serveDocs(req, env);
+    return serveDocs(req, env, ctx);
   },
 } satisfies ExportedHandler<Env>;

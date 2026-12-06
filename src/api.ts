@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { ownerMark } from "./serve";
 import type { AppEnv, FolderRow, NoteRow, Visibility } from "./types";
 import { endSession, resolveUser, startSession } from "./lib/auth";
 import { b64Decode, hashPassword, randomToken, sha256Hex, verifyPassword } from "./lib/crypto";
@@ -123,6 +124,7 @@ function publicNote(env: AppEnv["Bindings"], n: NoteRow, tags: string[] = []) {
     updated_at: n.updated_at,
     kind: n.kind,
     parent_id: n.parent_id ?? null,
+    notify: !!n.notify,
     tags,
     url: noteUrl(env, n),
   };
@@ -213,11 +215,16 @@ async function resolveParent(db: D1Database, value: unknown, noteId: string | nu
 // ---------- tree ----------
 
 api.get("/tree", async (c) => {
-  const [folders, notes, tagRows] = await c.env.DB.batch([
+  const [folders, notes, tagRows, opensRows] = await c.env.DB.batch([
     c.env.DB.prepare(`SELECT path, default_visibility, default_password_hash IS NOT NULL AS has_password FROM folders ORDER BY path`),
     c.env.DB.prepare(`SELECT * FROM notes ORDER BY updated_at DESC`),
     c.env.DB.prepare(`SELECT note_id, tag FROM note_tags ORDER BY tag`),
+    c.env.DB.prepare(`SELECT note_id, count(*) AS total, sum(seen = 0) AS unseen, max(at) AS last FROM opens GROUP BY note_id`),
   ]);
+  const openMap = new Map<string, { total: number; unseen: number; last: number }>();
+  for (const r of opensRows.results as Array<{ note_id: string; total: number; unseen: number; last: number }>) {
+    openMap.set(r.note_id, { total: r.total, unseen: r.unseen, last: r.last });
+  }
   const tagMap = new Map<string, string[]>();
   for (const r of tagRows.results as Array<{ note_id: string; tag: string }>) {
     tagMap.set(r.note_id, [...(tagMap.get(r.note_id) ?? []), r.tag]);
@@ -229,8 +236,50 @@ api.get("/tree", async (c) => {
       default_visibility: f.default_visibility,
       has_password: !!f.has_password,
     })),
-    notes: (notes.results as NoteRow[]).map((n) => publicNote(c.env, n, tagMap.get(n.id) ?? [])),
+    notes: (notes.results as NoteRow[]).map((n) => ({
+      ...publicNote(c.env, n, tagMap.get(n.id) ?? []),
+      opens: openMap.get(n.id) ?? { total: 0, unseen: 0, last: 0 },
+    })),
   });
+});
+
+// ---------- "Opened" alerts ----------
+
+/** Recent opens, newest first: of one note (?note=id) or of all notes. */
+api.get("/opens", async (c) => {
+  const note = c.req.query("note");
+  const limit = Math.min(Math.max(Number(c.req.query("limit")) || 50, 1), 200);
+  const rows = await c.env.DB.prepare(
+    `SELECT o.id, o.note_id, o.at, o.country, o.device, o.seen, n.title, n.path FROM opens o JOIN notes n ON n.id = o.note_id
+      ${note ? "WHERE o.note_id = ?" : ""} ORDER BY o.at DESC LIMIT ?`,
+  )
+    .bind(...(note ? [note, limit] : [limit]))
+    .all();
+  return c.json({ opens: rows.results.map((r) => ({ ...r, seen: !!r.seen })) });
+});
+
+/** Mark opens as seen: of one note ({note: id}) or all of them. */
+api.post("/opens/seen", async (c) => {
+  const body = await c.req.json<{ note?: string }>().catch(() => ({}) as { note?: string });
+  const stmt = body.note
+    ? c.env.DB.prepare(`UPDATE opens SET seen = 1 WHERE seen = 0 AND note_id = ?`).bind(body.note)
+    : c.env.DB.prepare(`UPDATE opens SET seen = 1 WHERE seen = 0`);
+  await stmt.run();
+  return c.json({ ok: true });
+});
+
+/** Clear a note's open history. */
+api.delete("/opens", async (c) => {
+  const note = c.req.query("note");
+  if (!note) throw new HttpError(400, "Give a note id.");
+  await c.env.DB.prepare(`DELETE FROM opens WHERE note_id = ?`).bind(note).run();
+  return c.json({ ok: true });
+});
+
+/** A link that marks this browser on the docs site as the owner's, so their own visits are not counted. */
+api.get("/owner-mark", async (c) => {
+  const u = c.get("user").id;
+  return c.json({ url: `${c.env.DOCS_ORIGIN}/.nr/owner?u=${encodeURIComponent(u)}&s=${await ownerMark(c.env, u)}` });
 });
 
 // ---------- folders ----------
@@ -285,6 +334,12 @@ api.patch("/folders", async (c) => {
       const parent = splitPath(to).folder;
       stmts.push(...(await ensureFolders(c.env.DB, parent)));
       const n = from.length;
+      // Remember every note's old address, so links to them keep working.
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT OR REPLACE INTO redirects (path, note_id, created_at) SELECT path, id, ? FROM notes WHERE substr(path, 1, ?) = ?`,
+        ).bind(Date.now(), n + 1, `${from}/`),
+      );
       // Rename the folder, every folder below it, and every note below it.
       stmts.push(
         c.env.DB.prepare(
@@ -294,6 +349,7 @@ api.patch("/folders", async (c) => {
           `UPDATE notes SET path = ? || substr(path, ?), folder_path = ? || substr(folder_path, ?), updated_at = updated_at
            WHERE substr(path, 1, ?) = ?`,
         ).bind(to, n + 1, to, n + 1, n + 1, `${from}/`),
+        c.env.DB.prepare(`DELETE FROM redirects WHERE path IN (SELECT path FROM notes)`),
       );
     }
   }
@@ -319,6 +375,9 @@ api.delete("/folders", async (c) => {
   await c.env.DB.batch([
     c.env.DB.prepare(`DELETE FROM files WHERE note_id IN (SELECT id FROM notes WHERE substr(path, 1, ?) = ?)`).bind(n, `${path}/`),
     c.env.DB.prepare(`DELETE FROM note_tags WHERE note_id IN (SELECT id FROM notes WHERE substr(path, 1, ?) = ?)`).bind(n, `${path}/`),
+    c.env.DB.prepare(`DELETE FROM redirects WHERE note_id IN (SELECT id FROM notes WHERE substr(path, 1, ?) = ?)`).bind(n, `${path}/`),
+    c.env.DB.prepare(`DELETE FROM opens WHERE note_id IN (SELECT id FROM notes WHERE substr(path, 1, ?) = ?)`).bind(n, `${path}/`),
+    c.env.DB.prepare(`UPDATE notes SET parent_id = NULL WHERE parent_id IN (SELECT id FROM notes WHERE substr(path, 1, ?) = ?)`).bind(n, `${path}/`),
     c.env.DB.prepare(`DELETE FROM notes WHERE substr(path, 1, ?) = ?`).bind(n, `${path}/`),
     c.env.DB.prepare(`DELETE FROM folders WHERE path = ? OR substr(path, 1, ?) = ?`).bind(path, n, `${path}/`),
   ]);
@@ -343,6 +402,8 @@ type PublishBody = {
   noindex?: boolean;
   /** Path or id of the main note this one belongs to; null or "" detaches it. */
   part_of?: string | null;
+  /** "Opened" alerts for this note. */
+  notify?: boolean;
 };
 
 api.post("/notes", async (c) => {
@@ -384,7 +445,7 @@ api.post("/notes", async (c) => {
     body.title = title;
     kind = "text";
     sourceText = text;
-    body.files = [{ path: "index.html", content: textNotePage(title, text, now), encoding: "utf8" }];
+    body.files = [{ path: "index.html", content: textNotePage(title, text), encoding: "utf8" }];
   }
 
   // 1. Files
@@ -471,6 +532,7 @@ api.post("/notes", async (c) => {
   } else {
     await assertPathFree(db, path, "note");
     stmts.push(...(await ensureFolders(db, folder)));
+    stmts.push(db.prepare(`DELETE FROM redirects WHERE path = ?`).bind(path));
     noteId = crypto.randomUUID();
     version = 1;
     finalVisibility = visibility ?? folderRow?.default_visibility ?? "public";
@@ -534,6 +596,7 @@ api.post("/notes", async (c) => {
     const parentId = await resolveParent(db, body.part_of, existing ? noteId : null);
     stmts.push(db.prepare(`UPDATE notes SET parent_id = ? WHERE id = ?`).bind(parentId, noteId));
   }
+  if (body.notify !== undefined) stmts.push(db.prepare(`UPDATE notes SET notify = ? WHERE id = ?`).bind(body.notify ? 1 : 0, noteId));
 
   await db.batch(stmts);
   const url = noteUrl(c.env, { path, file_count: files.length });
@@ -603,9 +666,11 @@ api.patch("/note", async (c) => {
     noindex?: boolean;
     tags?: string[] | string;
     part_of?: string | null;
+    notify?: boolean;
   }>();
   const db = c.env.DB;
   const stmts: D1PreparedStatement[] = [];
+  if (body.notify !== undefined) stmts.push(db.prepare(`UPDATE notes SET notify = ? WHERE id = ?`).bind(body.notify ? 1 : 0, note.id));
   if (body.part_of !== undefined) {
     stmts.push(db.prepare(`UPDATE notes SET parent_id = ? WHERE id = ?`).bind(await resolveParent(db, body.part_of, note.id), note.id));
   }
@@ -618,6 +683,11 @@ api.patch("/note", async (c) => {
   if (path !== note.path) {
     await assertPathFree(db, path, "note", note.id);
     stmts.push(...(await ensureFolders(db, folder)));
+    // Keep the old address working: the docs site sends it on to the new one.
+    stmts.push(
+      db.prepare(`DELETE FROM redirects WHERE path = ?`).bind(path),
+      db.prepare(`INSERT OR REPLACE INTO redirects (path, note_id, created_at) VALUES (?, ?, ?)`).bind(note.path, note.id, Date.now()),
+    );
   }
 
   const visibility = checkVisibility(body.visibility) ?? note.visibility;
@@ -629,7 +699,7 @@ api.patch("/note", async (c) => {
   if (note.kind === "text" && note.source_text !== null && newTitle !== note.title) {
     // The title is printed on a text note's page, so build a new version of the page.
     version += 1;
-    const page = textNotePage(newTitle, note.source_text, Date.now());
+    const page = textNotePage(newTitle, note.source_text);
     stmts.push(
       db
         .prepare(`INSERT INTO files (note_id, version, path, content_type, encoding, size, sha256, body) VALUES (?, ?, 'index.html', ?, 'utf8', ?, ?, ?)`)
@@ -668,6 +738,8 @@ api.delete("/note", async (c) => {
     c.env.DB.prepare(`DELETE FROM files WHERE note_id = ?`).bind(note.id),
     c.env.DB.prepare(`DELETE FROM note_tags WHERE note_id = ?`).bind(note.id),
     c.env.DB.prepare(`UPDATE notes SET parent_id = NULL WHERE parent_id = ?`).bind(note.id),
+    c.env.DB.prepare(`DELETE FROM redirects WHERE note_id = ?`).bind(note.id),
+    c.env.DB.prepare(`DELETE FROM opens WHERE note_id = ?`).bind(note.id),
     c.env.DB.prepare(`DELETE FROM notes WHERE id = ?`).bind(note.id),
   ]);
   return c.json({ deleted: note.path });
