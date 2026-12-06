@@ -1,0 +1,77 @@
+# Docs (docs.neighborranks.com)
+
+Publish HTML notes or plain written notes, organise them in folders and tags, and share them by link or password.
+One Cloudflare Worker and one D1 database. See [PLAN.md](PLAN.md) for the full plan.
+
+- Notes are served at `https://docs.neighborranks.com/<folder>/<name>`.
+- The dashboard is at `https://docs-admin.neighborranks.com`.
+
+## Run it on your Mac
+
+```bash
+npm install
+npm run db:migrate:local
+npm run user:create -- --email you@example.com --name "Your Name"
+npm run dev
+```
+
+- Dashboard: http://127.0.0.1:8787
+- Notes: http://localhost:8787
+
+`.dev.vars` holds the local settings and a local signing secret. It is not committed.
+
+## Put it live (first time)
+
+Use the Cloudflare account that owns `neighborranks.com`.
+
+```bash
+npx wrangler logout
+npx wrangler login
+npx wrangler d1 create neighborranks-docs
+```
+
+Copy the `database_id` it prints into `wrangler.jsonc`, then:
+
+```bash
+npm run db:migrate:remote
+npx wrangler secret put SESSION_SECRET
+npm run deploy
+npm run user:create -- --email you@example.com --name "Your Name" --remote
+```
+
+For `SESSION_SECRET`, paste a long random value, for example the output of `openssl rand -hex 32`.
+The deploy attaches both hostnames as custom domains, which needs `neighborranks.com` to be a zone in that same Cloudflare account.
+
+To deploy on every push to GitHub, connect the repository in Cloudflare: Workers & Pages → neighborranks-docs → Settings → Builds.
+
+## Publish from the terminal
+
+In the dashboard, click the gear icon and create a token. Then:
+
+```bash
+npm link                      # makes the `noted` command available everywhere
+noted login --api https://docs-admin.neighborranks.com --token <token>
+noted push report.html --folder audit
+noted push call-notes.md --folder clients/acme --tags "acme, calls"   # a text note with tags
+noted push ./course-folder --to notes/course --password <password>
+noted list --tag acme
+noted mkdir clients/acme
+noted delete audit/old-report
+```
+
+## Publish from Claude
+
+Copy the skill into your Claude skills folder once:
+
+```bash
+cp -R skills/noted ~/.claude/skills/
+```
+
+Then say "push this as a note to /audit" at the end of a session.
+
+## Limits
+
+- Each file can be at most about 1.9 MB (about 1.4 MB for images), because D1 stores up to 2 MB per row.
+- A folder note can have up to 500 files.
+- Passwords are hashed with 20,000 rounds of PBKDF2 to stay inside the free plan's CPU limit per request.
+- The last 5 versions of each note are kept.

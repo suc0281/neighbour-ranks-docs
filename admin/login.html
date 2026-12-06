@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Sign in · NeighborRanks Docs</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="login">
+    <form id="f">
+      <div>
+        <div class="brand" style="padding:0 0 6px"><span class="brand-mark">N</span><div class="brand-text"><div class="brand-name">NeighborRanks Docs</div></div></div>
+        <h1>Sign in</h1>
+      </div>
+      <label class="field">Email<input class="input" type="email" name="email" autocomplete="username" required autofocus></label>
+      <label class="field">Password<input class="input" type="password" name="password" autocomplete="current-password" required></label>
+      <div class="notice err" id="err" role="alert" hidden></div>
+      <button class="btn primary" type="submit" style="justify-content:center;height:38px">Sign in</button>
+    </form>
+  </main>
+  <script>
+    const f = document.getElementById("f");
+    const err = document.getElementById("err");
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      err.hidden = true;
+      const btn = f.querySelector("button");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: f.email.value, password: f.password.value }),
+        });
+        if (res.ok) return location.replace("/");
+        err.textContent = (await res.json().catch(() => ({}))).error || "Could not sign in.";
+        err.hidden = false;
+      } catch {
+        err.textContent = "Could not reach the server.";
+        err.hidden = false;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
