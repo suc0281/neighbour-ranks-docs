@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "neighborranks-docs",
+  "account_id": "b62fa3a598f5a7a56076c80e04937bef",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
 
@@ -13,7 +14,7 @@
       "binding": "DB",
       "database_name": "neighborranks-docs",
       // Replace with the id printed by `wrangler d1 create neighborranks-docs`.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "364c4b56-4568-4d48-a152-9a135ac4ff0d",
       "migrations_dir": "migrations"
     }
   ],

@@ -20,27 +20,25 @@ npm run dev
 
 `.dev.vars` holds the local settings and a local signing secret. It is not committed.
 
-## Put it live (first time)
+## Put it live
 
-Use the Cloudflare account that owns `neighborranks.com`.
-
-```bash
-npx wrangler logout
-npx wrangler login
-npx wrangler d1 create neighborranks-docs
-```
-
-Copy the `database_id` it prints into `wrangler.jsonc`, then:
+It is live on the Cloudflare account that owns `neighborranks.com` (account id in `wrangler.jsonc`).
+The Cloudflare login for this project is kept apart from any other Cloudflare login on the Mac, so start each session with:
 
 ```bash
-npm run db:migrate:remote
-npx wrangler secret put SESSION_SECRET
-npm run deploy
-npm run user:create -- --email you@example.com --name "Your Name" --remote
+export XDG_CONFIG_HOME=$HOME/.config/neighborranks
+npx wrangler whoami            # should show the neighborranks account
 ```
 
-For `SESSION_SECRET`, paste a long random value, for example the output of `openssl rand -hex 32`.
-The deploy attaches both hostnames as custom domains, which needs `neighborranks.com` to be a zone in that same Cloudflare account.
+Then:
+
+```bash
+npm run deploy                 # ship code changes
+npm run db:migrate:remote      # after adding a file to migrations/
+npm run user:create -- --email someone@neighborranks.com --name "Name" --remote
+```
+
+`SESSION_SECRET` is already set on Cloudflare. Replacing it signs everyone out: `npx wrangler secret put SESSION_SECRET`.
 
 To deploy on every push to GitHub, connect the repository in Cloudflare: Workers & Pages → neighborranks-docs → Settings → Builds.
 
