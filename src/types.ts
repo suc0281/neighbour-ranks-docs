@@ -33,6 +33,7 @@ export type NoteRow = {
   updated_at: number;
   kind: "html" | "text";
   source_text: string | null;
+  parent_id: string | null;
 };
 
 export type FolderRow = {

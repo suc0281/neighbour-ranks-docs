@@ -65,7 +65,13 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
   const rest = segments.slice(note.path.split("/").length).join("/");
   const isFolderNote = note.file_count > 1;
 
-  if (note.visibility === "private") return notFound();
+  // A note that is part of another note follows the main note's access settings,
+  // so one password (or one privacy switch) covers the whole report.
+  const access = note.parent_id
+    ? ((await env.DB.prepare(`SELECT * FROM notes WHERE id = ?`).bind(note.parent_id).first<NoteRow>()) ?? note)
+    : note;
+
+  if (access.visibility === "private") return notFound();
 
   // Clean URLs: a single-file note has no trailing slash; a folder note needs one so relative links work.
   if (rest === "") {
@@ -75,9 +81,9 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
   }
 
   // Password gate. The page is never sent until the password is right.
-  if (note.visibility === "password" && note.password_hash) {
-    const cookieName = `nr_pass_${note.id.replace(/-/g, "")}`;
-    const expected = await passCookieValue(env, note);
+  if (access.visibility === "password" && access.password_hash) {
+    const cookieName = `nr_pass_${access.id.replace(/-/g, "")}`;
+    const expected = await passCookieValue(env, access);
     const given = readCookie(req, cookieName);
     const enc = new TextEncoder();
     const allowed = !!given && timingSafeEqual(enc.encode(given), enc.encode(expected));
@@ -86,7 +92,7 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
       if (req.method === "POST" && rest === "") {
         const form = await req.formData();
         const pw = String(form.get("password") ?? "");
-        if (pw && (await verifyPassword(pw, note.password_hash))) {
+        if (pw && (await verifyPassword(pw, access.password_hash))) {
           const secure = url.protocol === "https:" ? "; Secure" : "";
           return new Response(null, {
             status: 303,
@@ -97,10 +103,10 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
             },
           });
         }
-        return html(passwordPage(note.title, true), 401);
+        return html(passwordPage(access.title, true), 401);
       }
       if (rest !== "") return notFound();
-      return html(passwordPage(note.title, false), 401);
+      return html(passwordPage(access.title, false), 401);
     }
   }
   if (req.method === "POST") return html("Method not allowed", 405, { allow: "GET, HEAD" });
@@ -121,9 +127,9 @@ export async function serveDocs(req: Request, env: Env): Promise<Response> {
     ...BASE_HEADERS,
     "content-type": hit.content_type,
     etag,
-    "cache-control": note.visibility === "public" ? "public, max-age=0, must-revalidate" : "private, no-store",
+    "cache-control": access.visibility === "public" ? "public, max-age=0, must-revalidate" : "private, no-store",
   };
-  if (note.noindex) headers["x-robots-tag"] = "noindex, nofollow";
+  if (access.noindex) headers["x-robots-tag"] = "noindex, nofollow";
   if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
 
   const body = hit.encoding === "base64" ? b64Decode(hit.body) : hit.body;

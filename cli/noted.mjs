@@ -17,6 +17,7 @@ const HELP = `noted: publish HTML notes
   noted login --api <dashboard url> --token <token>
   noted push <file.html | file.md | file.txt | folder> [--to folder/name] [--folder f] [--title "..."]
              [--tags "audit, acme"] [--password p | --private | --public]
+             [--part-of folder/main-note]   (show it inside another note; it follows that note's access)
   noted list [folder] [--tag name]
   noted mkdir <folder>
   noted delete <folder/name>
@@ -131,6 +132,7 @@ const commands = {
     }
     if (args.title) body.title = String(args.title);
     if (args.tags && args.tags !== true) body.tags = String(args.tags);
+    if (args["part-of"] && args["part-of"] !== true) body.part_of = String(args["part-of"]).replace(/^\/+|\/+$/g, "");
     if (args.password) {
       body.visibility = "password";
       body.password = String(args.password);
@@ -144,6 +146,7 @@ const commands = {
     console.log(res.url + (copied ? "   (copied)" : ""));
     if (res.visibility !== "public") console.log(`Visibility: ${res.visibility}`);
     if (res.tags?.length) console.log(`Tags: ${res.tags.join(", ")}`);
+    if (body.part_of) console.log(`Inside: /${body.part_of} (follows its access settings)`);
   },
 
   async list(args) {
@@ -155,10 +158,16 @@ const commands = {
       (n) => (!folder || n.folder === folder || n.folder.startsWith(folder + "/")) && (!tag || (n.tags || []).includes(tag)),
     );
     if (!notes.length) return console.log(tag ? `No notes tagged ${tag}${folder ? ` in /${folder}` : ""}.` : folder ? `Nothing in /${folder}.` : "No notes yet.");
-    for (const n of notes.sort((a, b) => a.path.localeCompare(b.path))) {
-      const flag = n.visibility === "public" ? "" : `  [${n.visibility}]`;
+    const shown = new Set(notes.map((n) => n.id));
+    const line = (n, indent = "") => {
+      const flag = n.visibility === "public" || n.parent_id ? "" : `  [${n.visibility}]`;
       const tags = (n.tags || []).length ? `  #${n.tags.join(" #")}` : "";
-      console.log(`/${n.path}${n.file_count > 1 ? "/" : ""}  ${n.title}${flag}${tags}`);
+      console.log(`${indent}/${n.path}${n.file_count > 1 ? "/" : ""}  ${n.title}${flag}${tags}`);
+    };
+    for (const n of notes.sort((a, b) => a.path.localeCompare(b.path))) {
+      if (n.parent_id && shown.has(n.parent_id)) continue;
+      line(n);
+      for (const p of tree.notes.filter((x) => x.parent_id === n.id)) line(p, "    └ ");
     }
   },
 

@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { AppEnv, FolderRow, NoteRow, Visibility } from "./types";
 import { endSession, resolveUser, startSession } from "./lib/auth";
-import { hashPassword, randomToken, sha256Hex, verifyPassword } from "./lib/crypto";
+import { b64Decode, hashPassword, randomToken, sha256Hex, verifyPassword } from "./lib/crypto";
 import {
   PathError,
   ancestors,
@@ -122,6 +122,7 @@ function publicNote(env: AppEnv["Bindings"], n: NoteRow, tags: string[] = []) {
     created_at: n.created_at,
     updated_at: n.updated_at,
     kind: n.kind,
+    parent_id: n.parent_id ?? null,
     tags,
     url: noteUrl(env, n),
   };
@@ -180,6 +181,33 @@ async function getNote(c: { env: AppEnv["Bindings"]; req: { query(k: string): st
   else throw new HttpError(400, "Give an id or a path.");
   if (!note) throw new HttpError(404, "That note does not exist.");
   return note;
+}
+
+/**
+ * Works out the note that `noteId` should become part of. Returns null to detach.
+ * Only one level: a main note cannot itself be part of another, and a part cannot have parts.
+ */
+async function resolveParent(db: D1Database, value: unknown, noteId: string | null): Promise<string | null> {
+  if (value === null || value === "" || value === false) return null;
+  if (typeof value !== "string") throw new HttpError(400, "part_of must be a note path or id.");
+  let parent = await db.prepare(`SELECT id, path, parent_id FROM notes WHERE id = ?`).bind(value).first<{ id: string; path: string; parent_id: string | null }>();
+  if (!parent) {
+    let p: string;
+    try {
+      p = normalizePath(value);
+    } catch {
+      throw new HttpError(400, `"${value}" is not a valid note path.`);
+    }
+    parent = await db.prepare(`SELECT id, path, parent_id FROM notes WHERE path = ?`).bind(p).first();
+  }
+  if (!parent) throw new HttpError(404, `There is no note at /${value.replace(/^\/+/, "")} to add this to.`);
+  if (parent.id === noteId) throw new HttpError(400, "A note cannot be part of itself.");
+  if (parent.parent_id) throw new HttpError(400, `/${parent.path} is itself part of another note. Add this to that main note instead.`);
+  if (noteId) {
+    const kids = await db.prepare(`SELECT COUNT(*) AS n FROM notes WHERE parent_id = ?`).bind(noteId).first<{ n: number }>();
+    if (kids && kids.n > 0) throw new HttpError(400, "This note has its own parts, so it cannot go inside another note.");
+  }
+  return parent.id;
 }
 
 // ---------- tree ----------
@@ -313,6 +341,8 @@ type PublishBody = {
   visibility?: Visibility;
   password?: string;
   noindex?: boolean;
+  /** Path or id of the main note this one belongs to; null or "" detaches it. */
+  part_of?: string | null;
 };
 
 api.post("/notes", async (c) => {
@@ -500,6 +530,11 @@ api.post("/notes", async (c) => {
   }
   flush();
 
+  if (body.part_of !== undefined) {
+    const parentId = await resolveParent(db, body.part_of, existing ? noteId : null);
+    stmts.push(db.prepare(`UPDATE notes SET parent_id = ? WHERE id = ?`).bind(parentId, noteId));
+  }
+
   await db.batch(stmts);
   const url = noteUrl(c.env, { path, file_count: files.length });
   return c.json(
@@ -518,6 +553,45 @@ api.get("/note", async (c) => {
   return c.json({ ...publicNote(c.env, note, await tagsOf(c.env.DB, note.id)), entry: note.entry, source_text: note.source_text, files: files.results });
 });
 
+/**
+ * Owner preview: serves a note's current files to the signed-in owner, whatever its visibility.
+ * The page runs in a sandbox (its own blank origin), so a script inside a note cannot act as the dashboard.
+ * Files sit under /api/preview/<id>/ so relative links inside folder notes keep working.
+ */
+api.get("/preview/:id/*", async (c) => {
+  const id = c.req.param("id");
+  const note = await c.env.DB.prepare(`SELECT * FROM notes WHERE id = ?`).bind(id).first<NoteRow>();
+  if (!note) return c.text("Not found", 404);
+  const prefix = `/api/preview/${id}/`;
+  const raw = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : "";
+  let rest: string;
+  try {
+    rest = decodeURIComponent(raw).replace(/^\/+/, "");
+  } catch {
+    return c.text("Not found", 404);
+  }
+  const wanted = rest === "" ? [note.entry] : [rest, `${rest}.html`, `${rest.replace(/\/$/, "")}/index.html`];
+  const ph = wanted.map(() => "?").join(",");
+  const rows = await c.env.DB.prepare(
+    `SELECT path, content_type, encoding, body FROM files WHERE note_id = ? AND version = ? AND path IN (${ph})`,
+  )
+    .bind(note.id, note.current_version, ...wanted)
+    .all<{ path: string; content_type: string; encoding: string; body: string }>();
+  const hit = wanted.map((w) => rows.results.find((f) => f.path === w)).find(Boolean);
+  if (!hit) return c.text("Not found", 404);
+  const body = hit.encoding === "base64" ? b64Decode(hit.body) : hit.body;
+  return new Response(body, {
+    headers: {
+      "content-type": hit.content_type,
+      "content-security-policy": "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms",
+      "x-frame-options": "SAMEORIGIN",
+      "x-content-type-options": "nosniff",
+      "cache-control": "private, no-store",
+      "x-robots-tag": "noindex, nofollow",
+    },
+  });
+});
+
 api.patch("/note", async (c) => {
   const note = await getNote(c);
   const body = await c.req.json<{
@@ -528,9 +602,13 @@ api.patch("/note", async (c) => {
     password?: string;
     noindex?: boolean;
     tags?: string[] | string;
+    part_of?: string | null;
   }>();
   const db = c.env.DB;
   const stmts: D1PreparedStatement[] = [];
+  if (body.part_of !== undefined) {
+    stmts.push(db.prepare(`UPDATE notes SET parent_id = ? WHERE id = ?`).bind(await resolveParent(db, body.part_of, note.id), note.id));
+  }
   if (body.tags !== undefined) stmts.push(...tagStatements(db, note.id, normalizeTags(body.tags)));
 
   const folder = body.folder !== undefined ? normalizePath(body.folder) : note.folder_path;
@@ -589,6 +667,7 @@ api.delete("/note", async (c) => {
   await c.env.DB.batch([
     c.env.DB.prepare(`DELETE FROM files WHERE note_id = ?`).bind(note.id),
     c.env.DB.prepare(`DELETE FROM note_tags WHERE note_id = ?`).bind(note.id),
+    c.env.DB.prepare(`UPDATE notes SET parent_id = NULL WHERE parent_id = ?`).bind(note.id),
     c.env.DB.prepare(`DELETE FROM notes WHERE id = ?`).bind(note.id),
   ]);
   return c.json({ deleted: note.path });

@@ -1,7 +1,8 @@
 // Dashboard for docs.neighborranks.com. Plain JavaScript, no build step.
 
 const $ = (id) => document.getElementById(id);
-const state = { folders: [], notes: [], docsOrigin: "", current: "", tag: "", search: "", user: null, kind: "all", sort: "recent" };
+const state = { folders: [], notes: [], docsOrigin: "", current: "", tag: "", search: "", user: null, kind: "all", sort: "recent", open: new Set(), note: "", expanded: new Set(JSON.parse(localStorage.getItem("nr_expanded") || "[]")) };
+const saveExpanded = () => localStorage.setItem("nr_expanded", JSON.stringify([...state.expanded]));
 
 // ---------- API ----------
 
@@ -178,48 +179,137 @@ const eTags = tagInput("eTags");
 // ---------- rendering ----------
 
 function render() {
+  if (state.note && !noteById(state.note)) state.note = "";
   renderTree();
-  renderCrumbs();
-  renderMain();
-  $("folderSettingsBtn").hidden = !state.current || !!state.tag;
-  $("tagSettingsBtn").hidden = !state.tag;
-  $("pageTitle").textContent = state.tag ? `#${state.tag}` : folderName(state.current);
-  const where = state.current ? `/${state.current}` : "the top level";
-  const f = state.folders.find((x) => x.path === state.current);
-  const lock = f && f.default_visibility !== "public" ? ` New notes here start as ${f.default_visibility}.` : "";
-  $("pageSub").textContent = state.tag
-    ? "Notes with this tag, from every folder."
-    : `Drop a file anywhere on this page to publish it to ${where}.${lock}`;
-  document.title = `${state.tag ? "#" + state.tag : folderName(state.current)} · NeighborRanks Docs`;
+  const note = state.note ? noteById(state.note) : null;
+  $("folderSettingsBtn").hidden = !!note || !state.current || !!state.tag;
+  $("tagSettingsBtn").hidden = !!note || !state.tag;
+  if (note) {
+    renderNoteView(note);
+  } else {
+    renderCrumbs();
+    renderMain();
+    $("pageTitle").textContent = state.tag ? `#${state.tag}` : folderName(state.current);
+    const where = state.current ? `/${state.current}` : "the top level";
+    const f = state.folders.find((x) => x.path === state.current);
+    const lock = f && f.default_visibility !== "public" ? ` New notes here start as ${f.default_visibility}.` : "";
+    $("pageSub").textContent = state.tag
+      ? "Notes with this tag, from every folder."
+      : `Drop a file anywhere on this page to publish it to ${where}. Drag notes in the sidebar to organise them.${lock}`;
+  }
+  document.title = `${note ? note.title : state.tag ? "#" + state.tag : folderName(state.current)} · NeighborRanks Docs`;
   closeDrawer();
 }
 
+function renderNoteView(n) {
+  const main = n.parent_id ? noteById(n.parent_id) : null;
+  const parts = main ? [] : partsOf(n.id);
+  const folderParts = n.folder ? n.folder.split("/") : [];
+  const crumbs = [`<button data-folder="">All notes</button>`];
+  folderParts.forEach((p, i) => crumbs.push(`<span class="sep">/</span><button data-folder="${esc(folderParts.slice(0, i + 1).join("/"))}">${esc(p)}</button>`));
+  if (main) crumbs.push(`<span class="sep">/</span><button data-note="${main.id}">${esc(main.title)}</button>`);
+  crumbs.push(`<span class="sep">/</span>`);
+  $("crumbs").innerHTML = crumbs.join("");
+  $("pageTitle").textContent = n.title;
+  $("pageSub").textContent = "";
+  $("folderChips").innerHTML = "";
+
+  const k = KIND(n);
+  const access = main || n;
+  const visText = { public: "Anyone with the link", password: "Password protected", private: "Only you (hidden)" }[access.visibility];
+  const chips = [
+    `<span class="meta-chip">${icon(KIND_ICON[k])}${KIND_LABEL[k]}</span>`,
+    `<span class="meta-chip ${access.visibility}">${icon(access.visibility === "public" ? "globe" : access.visibility === "password" ? "lock" : "eye-off")}${visText}${main ? " · from main note" : ""}</span>`,
+    `<span class="meta-chip" title="${new Date(n.updated_at).toLocaleString()}">Updated ${ago(n.updated_at)}</span>`,
+    `<span class="meta-chip">${n.file_count > 1 ? `${n.file_count} files · ` : ""}${size(n.total_size)}</span>`,
+    ...(n.tags || []).map((t) => `<button class="tag-chip" data-tag="${esc(t)}">#${esc(t)}</button>`),
+  ].join("");
+
+  const partsBox = main
+    ? `<div class="nv-section"><div class="section-title">Part of</div><div class="list">${noteRow(main, true, { child: false, compact: true })}</div></div>`
+    : `<div class="nv-section"><div class="section-title">Pages inside${parts.length ? ` · ${parts.length}` : ""}</div>${
+        parts.length
+          ? `<div class="list">${parts.map((p) => noteRow(p, true, { child: true })).join("")}</div>`
+          : `<div class="nv-empty" data-note-drop="${n.id}">Drag a note onto this note in the sidebar to put it inside, for example the data behind a report. It keeps its own link and follows this note's access.</div>`
+      }</div>`;
+
+  // Loaded through the dashboard, so password and private notes preview too. Sandboxed: no access to the dashboard.
+  const preview = `<iframe class="nv-frame" src="/api/preview/${n.id}/" title="Preview of ${esc(n.title)}" loading="lazy"></iframe>`;
+
+  $("notes").innerHTML = `<div class="note-view" data-id="${n.id}">
+    <div class="nv-bar">
+      <a class="nv-url" href="${esc(n.url)}" target="_blank" rel="noopener">${icon("link")}<span>${esc(n.url.replace(/^https?:\/\//, ""))}</span></a>
+      <button class="btn" data-act="copy">${icon("link")}Copy link</button>
+      <a class="btn" href="${esc(n.url)}" target="_blank" rel="noopener">${icon("open")}Open</a>
+      <button class="btn primary" data-act="edit">${icon("edit")}Edit</button>
+    </div>
+    <div class="nv-meta">${chips}</div>
+    ${partsBox}
+    <div class="nv-section"><div class="section-title">Preview</div>${preview}</div>
+  </div>`;
+}
+
 function countIn(path) {
-  return state.notes.filter((n) => n.folder === path || n.folder.startsWith(path + "/")).length;
+  return state.notes.filter((n) => !n.parent_id && (n.folder === path || n.folder.startsWith(path + "/"))).length;
 }
 
 function renderTree() {
+  const sel = state.note ? noteById(state.note) : null;
+  // Keep the path to whatever is open visible.
+  const openFolder = sel ? sel.folder : state.current;
+  if (openFolder) for (const p of ancestorsOf(openFolder)) state.expanded.add(p);
+  if (sel?.parent_id) state.expanded.add("n:" + sel.parent_id);
+
   const items = [
-    `<button class="tree-item${state.current === "" && !state.tag ? " active" : ""}" data-folder="" style="padding-left:8px">${icon("all")}<span class="name">All notes</span><span class="count">${state.notes.length}</span></button>`,
+    `<button class="tree-item${!state.note && state.current === "" && !state.tag ? " active" : ""}" data-folder="" style="--d:0">${icon("all")}<span class="name">All notes</span><span class="count">${state.notes.filter((n) => !n.parent_id).length}</span></button>`,
   ];
-  for (const f of state.folders) {
-    const depth = f.path.split("/").length - 1;
+  const noteItem = (n, depth) => {
+    const parts = partsOf(n.id);
+    const open = state.expanded.has("n:" + n.id);
+    const k = KIND(n);
     items.push(
-      `<button class="tree-item${state.current === f.path && !state.tag ? " active" : ""}" data-folder="${esc(f.path)}" style="padding-left:${8 + depth * 16}px" title="/${esc(f.path)}">` +
-        `${icon(f.default_visibility === "password" ? "lock" : "folder")}<span class="name">${esc(folderName(f.path))}</span><span class="count">${countIn(f.path) || ""}</span></button>`,
+      `<div class="tree-row" style="--d:${depth}">` +
+        (parts.length
+          ? `<button class="twist${open ? " open" : ""}" data-expand="n:${n.id}" aria-label="${open ? "Hide" : "Show"} pages inside">${icon("chev-r")}</button>`
+          : `<span class="twist-gap"></span>`) +
+        `<button class="tree-item note-item${state.note === n.id ? " active" : ""}${n.parent_id ? " part" : ""}" data-note="${n.id}" draggable="true" title="/${esc(n.path)}">` +
+        `<span class="ti ${k}">${icon(KIND_ICON[k])}</span><span class="name">${esc(n.title)}</span>` +
+        `${!n.parent_id && n.visibility !== "public" ? `<span class="vis-dot" title="${VIS_LABEL[n.visibility]}">${icon(n.visibility === "password" ? "lock" : "eye-off")}</span>` : ""}</button></div>`,
     );
-  }
+    if (open) for (const p of parts) noteItem(p, depth + 1);
+  };
+  const folderItem = (f, depth) => {
+    const open = state.expanded.has(f.path);
+    const subs = state.folders.filter((x) => parentOf(x.path) === f.path);
+    const notes = mainNotesIn(f.path);
+    const has = subs.length || notes.length;
+    items.push(
+      `<div class="tree-row" style="--d:${depth}">` +
+        (has
+          ? `<button class="twist${open ? " open" : ""}" data-expand="${esc(f.path)}" aria-label="${open ? "Collapse" : "Expand"} folder">${icon("chev-r")}</button>`
+          : `<span class="twist-gap"></span>`) +
+        `<button class="tree-item${!state.note && state.current === f.path && !state.tag ? " active" : ""}" data-folder="${esc(f.path)}" title="/${esc(f.path)}">` +
+        `${icon(f.default_visibility === "password" ? "lock" : "folder")}<span class="name">${esc(folderName(f.path))}</span><span class="count">${countIn(f.path) || ""}</span></button></div>`,
+    );
+    if (!open) return;
+    for (const sub of subs) folderItem(sub, depth + 1);
+    for (const n of notes) noteItem(n, depth + 1);
+  };
+  for (const f of state.folders.filter((x) => !x.path.includes("/"))) folderItem(f, 0);
+  for (const n of mainNotesIn("")) noteItem(n, 0);
   $("tree").innerHTML = items.join("");
+
   const tags = tagCounts();
   $("tagTree").innerHTML = tags.length
     ? tags
-        .map(
-          ([t, n]) =>
-            `<button class="tree-item${state.tag === t ? " active" : ""}" data-tag="${esc(t)}">${icon("tag")}<span class="name">${esc(t)}</span><span class="count">${n}</span></button>`,
-        )
+        .map(([t, n]) => `<button class="tree-item${state.tag === t ? " active" : ""}" data-tag="${esc(t)}" style="--d:0">${icon("tag")}<span class="name">${esc(t)}</span><span class="count">${n}</span></button>`)
         .join("")
-    : `<p class="hint" style="margin:2px 8px 8px">No tags yet. Add them when you publish or edit a note.</p>`;
+    : `<p class="hint" style="margin:2px 12px 8px">No tags yet. Add them when you publish or edit a note.</p>`;
 }
+
+const ancestorsOf = (p) => p.split("/").map((_, i, a) => a.slice(0, i + 1).join("/"));
+const mainNotesIn = (folder) =>
+  state.notes.filter((n) => n.folder === folder && !n.parent_id).sort((a, b) => a.title.localeCompare(b.title));
 
 function renderCrumbs() {
   if (state.tag) {
@@ -243,20 +333,35 @@ const KIND = (n) => (n.kind === "text" ? "text" : n.file_count > 1 ? "bundle" : 
 const KIND_ICON = { text: "doc", bundle: "stack", html: "code" };
 const KIND_LABEL = { text: "Text note", bundle: "HTML folder", html: "HTML page" };
 
-function noteRow(n, showFolder) {
+const partsOf = (id) => state.notes.filter((x) => x.parent_id === id).sort((a, b) => a.title.localeCompare(b.title));
+const noteById = (id) => state.notes.find((x) => x.id === id);
+
+function noteRow(n, showFolder, { child = false, inList = null } = {}) {
   const k = KIND(n);
+  const parts = child ? [] : partsOf(n.id);
+  const main = n.parent_id ? noteById(n.parent_id) : null;
+  const open = state.open.has(n.id) || (state.search.trim() && parts.length);
+  const toggle = parts.length
+    ? `<button class="parts-toggle${open ? " open" : ""}" data-toggle="${n.id}" aria-expanded="${open ? "true" : "false"}">${icon("chev-r")}${parts.length} page${parts.length === 1 ? "" : "s"} inside</button>`
+    : "";
+  // Shown on its own (its main note is not in this list): say what it belongs to.
+  const partOf = main && !child && !(inList && inList.has(main.id))
+    ? `<button class="part-of" data-open-main="${main.id}" title="Show the main note">${icon("corner")}Part of ${esc(main.title)}</button>`
+    : "";
   const vis =
-    n.visibility === "public"
+    child || main
+      ? ""
+      : n.visibility === "public"
       ? ""
       : `<span class="badge ${n.visibility}">${icon(n.visibility === "password" ? "lock" : "eye-off")}${VIS_LABEL[n.visibility]}</span>`;
   const tags = (n.tags || []).length
     ? `<span class="tags">${n.tags.map((t) => `<button class="tag-chip${state.tag === t ? " on" : ""}" data-tag="${esc(t)}">#${esc(t)}</button>`).join("")}</span>`
     : "";
-  return `<div class="note" draggable="true" data-id="${n.id}">
+  const row = `<div class="note${child ? " child" : ""}" draggable="true" data-id="${n.id}">
     <span class="ntype ${k}" title="${KIND_LABEL[k]}">${icon(KIND_ICON[k])}</span>
     <div class="nmain">
-      <div class="title"><a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.title)}</a>${vis}</div>
-      <div class="sub"><span class="p">/${esc(showFolder ? n.path : n.slug)}${n.file_count > 1 ? "/" : ""}</span>${tags}</div>
+      <div class="title"><a href="#note/${n.id}" data-note="${n.id}">${esc(n.title)}</a>${vis}</div>
+      <div class="sub"><span class="p">/${esc(showFolder || child ? n.path : n.slug)}${n.file_count > 1 ? "/" : ""}</span>${toggle}${partOf}${tags}</div>
     </div>
     <div class="meta"><span title="${new Date(n.updated_at).toLocaleString()}">${ago(n.updated_at)}</span><small>${n.file_count > 1 ? `${n.file_count} files · ` : ""}${size(n.total_size)}</small></div>
     <div class="acts">
@@ -265,6 +370,10 @@ function noteRow(n, showFolder) {
       <button class="icon-btn" data-act="edit" title="Edit" aria-label="Edit">${icon("edit")}</button>
     </div>
   </div>`;
+  if (!parts.length) return row;
+  return `<div class="note-group${open ? " open" : ""}">${row}<div class="parts"${open ? "" : " hidden"}>${parts
+    .map((p) => noteRow(p, showFolder, { child: true }))
+    .join("")}</div></div>`;
 }
 
 function renderMain() {
@@ -276,8 +385,11 @@ function renderMain() {
   else if (state.tag || state.current === "") notes = pool;
   else notes = state.notes.filter((n) => n.folder === state.current);
 
-  const counts = { all: notes.length, html: 0, text: 0 };
-  for (const n of notes) counts[n.kind === "text" ? "text" : "html"]++;
+  // Count what the list shows: a page inside a note is counted with its main note, not on its own.
+  const listed = new Set(notes.map((n) => n.id));
+  const shown = notes.filter((n) => !(n.parent_id && listed.has(n.parent_id)));
+  const counts = { all: shown.length, html: 0, text: 0 };
+  for (const n of shown) counts[n.kind === "text" ? "text" : "html"]++;
   if (state.kind !== "all") notes = notes.filter((n) => (n.kind === "text" ? "text" : "html") === state.kind);
   notes = [...notes].sort(
     state.sort === "name" ? (x, y) => x.title.localeCompare(y.title) : (x, y) => y.updated_at - x.updated_at,
@@ -307,7 +419,9 @@ function renderMain() {
     const nothingAtAll = !q && !counts.all;
     $("notes").innerHTML =
       (counts.all || q ? toolbar : "") +
-      (nothingAtAll && !state.tag
+      (nothingAtAll && !state.tag && sub.length
+        ? `<div class="nv-empty">No notes directly in this folder. Open a folder above, or drop a file here to publish it to /${esc(state.current)}.</div>`
+        : nothingAtAll && !state.tag
         ? `<div class="drop-empty">
             <span class="dz-icon">${icon("upload")}</span>
             <strong>Nothing in ${state.current ? "this folder" : "here"} yet</strong>
@@ -318,12 +432,27 @@ function renderMain() {
     return;
   }
   const showFolder = q || state.tag || state.current === "";
-  $("notes").innerHTML = toolbar + `<div class="list">${notes.map((n) => noteRow(n, showFolder)).join("")}</div>`;
+  // A part is listed under its main note. Main notes stay in the list when only a part matched a search.
+  const ids = new Set(notes.map((n) => n.id));
+  if (q) for (const n of [...notes]) if (n.parent_id && !ids.has(n.parent_id) && noteById(n.parent_id)) { ids.add(n.parent_id); notes.push(noteById(n.parent_id)); }
+  const top = notes.filter((n) => !(n.parent_id && ids.has(n.parent_id)));
+  $("notes").innerHTML = toolbar + `<div class="list">${top.map((n) => noteRow(n, showFolder, { inList: ids })).join("")}</div>`;
 }
 
 // ---------- navigation ----------
 
+function goNote(id) {
+  state.note = id;
+  state.tag = "";
+  state.search = "";
+  $("search").value = "";
+  render();
+  history.replaceState(null, "", `#note/${id}`);
+  $("notes").closest(".content").scrollTop = 0;
+}
+
 function go(folder) {
+  state.note = "";
   state.current = folder;
   state.kind = "all";
   state.tag = "";
@@ -334,6 +463,7 @@ function go(folder) {
 }
 
 function goTag(tag) {
+  state.note = "";
   state.tag = tag;
   state.kind = "all";
   state.current = "";
@@ -346,6 +476,7 @@ function goTag(tag) {
 function applyHash() {
   const h = decodeURIComponent(location.hash.replace(/^#/, ""));
   if (h.startsWith("tag/")) return { tag: h.slice(4), folder: "" };
+  if (h.startsWith("note/")) return { tag: "", folder: "", note: h.slice(5) };
   return { tag: "", folder: h.replace(/^\/?/, "") };
 }
 
@@ -353,6 +484,31 @@ document.addEventListener("click", (e) => {
   const closer = e.target.closest("[data-close]");
   if (closer) return closer.closest("dialog").close();
 
+  const ex = e.target.closest("[data-expand]");
+  if (ex) {
+    const key = ex.dataset.expand;
+    state.expanded.has(key) ? state.expanded.delete(key) : state.expanded.add(key);
+    saveExpanded();
+    return renderTree();
+  }
+  const noteLink = e.target.closest("[data-note]");
+  if (noteLink && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    return goNote(noteLink.dataset.note);
+  }
+  const tog = e.target.closest("[data-toggle]");
+  if (tog) {
+    const id = tog.dataset.toggle;
+    state.open.has(id) ? state.open.delete(id) : state.open.add(id);
+    return renderMain();
+  }
+  const om = e.target.closest("[data-open-main]");
+  if (om) {
+    const main = noteById(om.dataset.openMain);
+    state.open.add(main.id);
+    go(main.folder);
+    return requestAnimationFrame(() => document.querySelector(`.note[data-id="${main.id}"]`)?.scrollIntoView({ block: "center" }));
+  }
   const kindBtn = e.target.closest("[data-kind]");
   if (kindBtn) {
     state.kind = kindBtn.dataset.kind;
@@ -369,11 +525,17 @@ document.addEventListener("click", (e) => {
   if (tagBtn) return goTag(tagBtn.dataset.tag);
 
   const f = e.target.closest("[data-folder]");
-  if (f && (f.closest("#tree") || f.closest("#crumbs") || f.closest("#folderChips"))) return go(f.dataset.folder);
+  if (f && (f.closest("#tree") || f.closest("#crumbs") || f.closest("#folderChips"))) {
+    if (f.closest("#tree") && f.dataset.folder) {
+      state.expanded.add(f.dataset.folder);
+      saveExpanded();
+    }
+    return go(f.dataset.folder);
+  }
 
   const act = e.target.closest("[data-act]");
   if (act) {
-    const note = state.notes.find((n) => n.id === act.closest(".note").dataset.id);
+    const note = state.notes.find((n) => n.id === act.closest("[data-id]").dataset.id);
     if (act.dataset.act === "copy") copyLink(note);
     if (act.dataset.act === "edit") openEdit(note);
   }
@@ -517,6 +679,8 @@ document.addEventListener("dragover", (e) => {
   const target = e.target.closest?.("[data-folder]");
   document.querySelectorAll(".drop-target").forEach((el) => el !== target && el.classList.remove("drop-target"));
   if (target && (target.closest("#tree") || target.closest("#folderChips"))) target.classList.add("drop-target");
+  const nt = draggingNote && noteDropTarget(e.target);
+  if (nt) nt.el.classList.add("drop-target");
 });
 document.addEventListener("drop", async (e) => {
   e.preventDefault();
@@ -526,6 +690,8 @@ document.addEventListener("drop", async (e) => {
   const target = e.target.closest?.("[data-folder]");
   const folder = target && (target.closest("#tree") || target.closest("#folderChips")) ? target.dataset.folder : state.current;
 
+  const nt = draggingNote && noteDropTarget(e.target);
+  if (nt) return setPartOf(draggingNote, nt.id);
   if (draggingNote) return moveNote(draggingNote, folder);
   if (!isFileDrag(e)) return;
 
@@ -569,26 +735,52 @@ $("dirInput").onchange = async (e) => {
 
 let draggingNote = null;
 document.addEventListener("dragstart", (e) => {
-  const row = e.target.closest?.(".note");
+  const row = e.target.closest?.(".note, .note-item");
   if (!row) return;
-  draggingNote = state.notes.find((n) => n.id === row.dataset.id);
+  draggingNote = noteById(row.dataset.id || row.dataset.note);
+  if (!draggingNote) return;
   row.classList.add("dragging");
   e.dataTransfer.effectAllowed = "move";
   e.dataTransfer.setData("text/plain", draggingNote.url);
 });
 document.addEventListener("dragend", () => {
-  document.querySelectorAll(".note.dragging").forEach((el) => el.classList.remove("dragging"));
+  document.querySelectorAll(".dragging").forEach((el) => el.classList.remove("dragging"));
   document.querySelectorAll(".drop-target").forEach((el) => el.classList.remove("drop-target"));
   setTimeout(() => (draggingNote = null), 0);
 });
 
+/** A main note (not itself a page) that the dragged note can go inside. */
+function noteDropTarget(el) {
+  const t = el.closest?.(".note:not(.child), .note-item, [data-note-drop]");
+  if (!t || !draggingNote) return null;
+  const id = t.dataset.id || t.dataset.note || t.dataset.noteDrop;
+  const target = noteById(id);
+  if (!target || target.id === draggingNote.id || target.parent_id || partsOf(draggingNote.id).length) return null;
+  return { el: t, id };
+}
+
 async function moveNote(note, folder) {
   draggingNote = null;
-  if (note.folder === folder) return;
+  if (note.folder === folder && !note.parent_id) return;
   try {
-    const updated = await api(`/note?id=${note.id}`, { method: "PATCH", body: { folder } });
+    // Dropping a page onto a folder takes it out of its main note.
+    const body = note.parent_id ? { folder, part_of: null } : { folder };
+    const updated = await api(`/note?id=${note.id}`, { method: "PATCH", body });
     await refresh();
-    toast(`Moved to /${esc(updated.path)}`);
+    toast(note.parent_id ? `Now a separate note in /${esc(updated.folder || "")}` : `Moved to /${esc(updated.path)}`);
+  } catch (err) {
+    toast(esc(err.message), { error: true });
+  }
+}
+
+async function setPartOf(note, mainId) {
+  draggingNote = null;
+  if (note.parent_id === mainId) return;
+  try {
+    await api(`/note?id=${note.id}`, { method: "PATCH", body: { part_of: mainId } });
+    state.open.add(mainId);
+    await refresh();
+    toast(mainId ? `“${esc(note.title)}” is now inside “${esc(noteById(mainId).title)}”. Its link has not changed.` : "Saved.");
   } catch (err) {
     toast(esc(err.message), { error: true });
   }
@@ -755,6 +947,13 @@ function openEdit(note) {
   $("ePw").value = "";
   $("eIndex").checked = !note.noindex;
   eTags.set(note.tags);
+  const hasParts = partsOf(note.id).length > 0;
+  const mains = state.notes.filter((x) => !x.parent_id && x.id !== note.id).sort((a, b) => a.title.localeCompare(b.title));
+  $("ePart").innerHTML =
+    `<option value="">Nothing. This is a main note</option>` +
+    mains.map((m) => `<option value="${m.id}"${m.id === note.parent_id ? " selected" : ""}>${esc(m.title)} · /${esc(m.path)}</option>`).join("");
+  $("ePart").disabled = hasParts;
+  $("ePart").title = hasParts ? "This note has pages inside it, so it cannot go inside another note." : "";
   $("eErr").hidden = true;
   $("eEditText").hidden = note.kind !== "text";
   $("eInfo").textContent = `Version ${note.version} · ${note.file_count} file${note.file_count > 1 ? "s" : ""} · ${size(note.total_size)} · updated ${ago(note.updated_at)}`;
@@ -766,10 +965,16 @@ function syncEdit() {
   const folder = $("eFolder").value;
   const slug = slugify($("eSlug").value) || editing.slug;
   $("ePath").textContent = `${state.docsOrigin}/${folder ? folder + "/" : ""}${slug}${editing.file_count > 1 ? "/" : ""}`;
-  $("ePwWrap").hidden = $("eVis").value !== "password";
+  const main = noteById($("ePart").value);
+  $("eVisRow").hidden = $("eIndexRow").hidden = !!main;
+  $("ePartHint").hidden = !main && !partsOf(editing.id).length;
+  $("ePartHint").textContent = main
+    ? `Shows under “${main.title}” in the dashboard. Who can open it and search indexing follow that note. Its link stays the same.`
+    : `${partsOf(editing.id).length} page(s) inside this note follow its access settings.`;
+  $("ePwWrap").hidden = !!main || $("eVis").value !== "password";
   $("ePw").placeholder = editing.visibility === "password" ? "Leave blank to keep" : "Required";
 }
-["eFolder", "eSlug", "eVis"].forEach((id) => $(id).addEventListener("input", syncEdit));
+["eFolder", "eSlug", "eVis", "ePart"].forEach((id) => $(id).addEventListener("input", syncEdit));
 
 $("editForm").addEventListener("submit", async (e) => {
   if (e.submitter?.value !== "save") return;
@@ -782,7 +987,12 @@ $("editForm").addEventListener("submit", async (e) => {
     noindex: !$("eIndex").checked,
     tags: eTags.get(),
   };
-  if ($("ePw").value) body.password = $("ePw").value;
+  if (($("ePart").value || null) !== (editing.parent_id || null)) body.part_of = $("ePart").value || null;
+  if (body.part_of) {
+    delete body.visibility;
+    delete body.noindex;
+  }
+  if ($("ePw").value && !$("ePart").value) body.password = $("ePw").value;
   try {
     const moved = body.folder !== editing.folder || body.slug !== editing.slug;
     const res = await api(`/note?id=${editing.id}`, { method: "PATCH", body });
@@ -810,7 +1020,9 @@ $("eEditText").onclick = async () => {
 $("eDelete").onclick = async () => {
   const note = editing;
   $("editDlg").close();
-  if (!(await confirmBox("Delete this note?", `“${note.title}” at /${note.path} will be deleted. Its link will stop working. This cannot be undone.`))) return;
+  const n = partsOf(note.id).length;
+  const extra = n ? ` The ${n} page${n === 1 ? "" : "s"} inside it stay, as separate notes.` : "";
+  if (!(await confirmBox("Delete this note?", `“${note.title}” at /${note.path} will be deleted. Its link will stop working. This cannot be undone.${extra}`))) return;
   try {
     await api(`/note?id=${note.id}`, { method: "DELETE" });
     await refresh();
@@ -973,9 +1185,13 @@ $("logoutBtn").onclick = async () => {
 };
 
 window.addEventListener("hashchange", () => {
-  const { tag, folder } = applyHash();
+  const { tag, folder, note } = applyHash();
+  if (note) {
+    if (note !== state.note) goNote(note);
+    return;
+  }
   if (tag && tag !== state.tag) goTag(tag);
-  else if (!tag && (folder !== state.current || state.tag)) go(folder);
+  else if (!tag && (folder !== state.current || state.tag || state.note)) go(folder);
 });
 
 // ---------- start ----------
@@ -986,6 +1202,6 @@ window.addEventListener("hashchange", () => {
   $("who").textContent = me.user.name || me.user.email;
   $("who").title = me.user.email;
   $("avatar").textContent = (me.user.name || me.user.email).trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
-  ({ tag: state.tag, folder: state.current } = applyHash());
+  ({ tag: state.tag, folder: state.current, note: state.note = "" } = applyHash());
   await refresh();
 })().catch((err) => toast(esc(err.message), { error: true }));

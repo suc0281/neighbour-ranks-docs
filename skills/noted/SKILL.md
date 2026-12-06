@@ -24,6 +24,12 @@ noted push draft.html --folder notes --private
 noted push call-notes.md --folder clients/acme --tags "acme, call-notes"
 ```
 
+A note can sit inside another note, for example the raw data behind a report. Push it with `--part-of <main note path>`. It keeps its own link, shows under the main note in the dashboard, and follows the main note's password or privacy. When a note links to another of the user's notes that supports it, publish that one with `--part-of` and point the link at its new address on docs.neighborranks.com.
+
+```bash
+noted push dry-run.html --to notes/chatgpt-local-search-dry-run --part-of notes/steve-toth-ai-answer-trail
+```
+
 Tags group notes across folders (for example a client name, `audit`, `draft`). Add the ones the user mentions; do not invent many.
 
 - The URL name comes from the page `<title>` unless `--to` gives one.
